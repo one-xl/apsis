@@ -1,0 +1,38 @@
+# Rust 编译产物与本机特定工具链路径配置
+/target/
+/dist/
+.cargo/config.toml
+.cargo/config
+
+# 严禁入库的本地运行配置、账号快照仓库、回滚点与加密凭据
+config.json
+*.config.json
+index.json
+manifest.json
+vault/
+.vault/
+.rollback/
+profiles/
+*.dpapi
+*.dpapi.tmp
+
+# Antigravity / Chromium 登录态与敏感文件防误放拦截
+credential-user-scope
+app_storage.json
+Local State
+Preferences
+Cookies
+Cookies-journal
+oauth_creds.json
+google_accounts.json
+Network/
+Local Storage/
+Session Storage/
+Partitions/
+
+# 日志与系统临时文件
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

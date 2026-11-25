@@ -1,0 +1,56 @@
+[package]
+name = "agy-switcher"
+version = "0.1.0"
+edition = "2021"
+description = "Apsis - Antigravity 2.0 原生桌面端零反代账号一键切换、额度查询与日志监控自动切号工具"
+
+[lib]
+name = "agy_switcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "apsis"
+path = "src/main.rs"
+
+[[bin]]
+name = "apsis-cli"
+path = "src/bin/agy-switcher-cli.rs"
+
+[dependencies]
+# 原生跨线程即时模式 GUI 框架（仅启用 glow 后端，避免额外链接问题）
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
+# 用于在启动时解码内嵌的应用窗口图标 PNG
+image = { version = "0.25", default-features = false, features = ["png"] }
+# 数据序列化与配置持久化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 时间与重置倒计时计算
+chrono = { version = "0.4", features = ["serde"] }
+# 文件完整性 SHA-256 校验
+sha2 = "0.10"
+hex = "0.4"
+# 结构化错误定义
+thiserror = "2"
+# 递归目录扫描
+walkdir = "2"
+
+# Windows 原生凭据管理、DPAPI 加密与进程枚举（纯 Win32 系统 DLL 绑定）
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+]
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
