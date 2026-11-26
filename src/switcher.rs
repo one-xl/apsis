@@ -1,7 +1,9 @@
 //! Antigravity 2.0 账号快照采集、完整性校验、原子切换与回滚核心引擎。
 
 use crate::config::{AppConfig, AUTH_WHITELIST_FILES};
-use crate::local_reader::{auto_probe_local_quota, inspect_current_state, CurrentDesktopState};
+use crate::local_reader::{
+    auto_probe_local_quota, inspect_current_state, CurrentDesktopState, OfficialCliQuotaProbe,
+};
 use crate::model::{
     mask_scope_value, write_json_atomic, AccountProfile, FileDigestEntry, PlanTier,
     QuotaSnapshot, SnapshotManifest, VaultIndex,
@@ -136,6 +138,7 @@ impl<P: ProcessController, C: CredentialStore> AccountManager<P, C> {
     }
 
     /// 根据本机当前观测到的 `scope_id` 或 `email` 匹配已录入的档案。
+    /// 若桌面端处于未登录或新登录未收录状态，必须返回 `None`，绝不错误回退成旧的 `active_profile_id` 导致额度串号。
     pub fn match_active_profile<'a>(
         &'a self,
         state: &CurrentDesktopState,
@@ -159,9 +162,6 @@ impl<P: ProcessController, C: CredentialStore> AccountManager<P, C> {
             {
                 return Some(p);
             }
-        }
-        if let Some(active_id) = self.index.active_profile_id.as_deref() {
-            return self.index.profiles.iter().find(|p| p.id == active_id);
         }
         None
     }
@@ -850,14 +850,14 @@ impl<P: ProcessController, C: CredentialStore> AccountManager<P, C> {
         Ok(updated)
     }
 
-    /// 刷新单个已收录账号的实时官方配额（支持非激活备选账号：通过 RAII 凭据守卫临时借用、查完必还原且不干扰运行中的桌面端）。
+    /// 刷新单个已收录账号的实时官方配额（附带官方 CLI 认证邮箱防串号校验；非激活号使用短脉冲 RAII 守卫查完即还）。
     pub fn refresh_profile_quota_with_probe<F>(
         &mut self,
         profile_id: &str,
         mut probe_fn: F,
     ) -> Result<AccountProfile, String>
     where
-        F: FnMut(Option<&Path>) -> Result<(QuotaSnapshot, Option<PlanTier>), String>,
+        F: FnMut(Option<&Path>) -> Result<OfficialCliQuotaProbe, String>,
     {
         let target = self
             .find_profile(profile_id)
@@ -871,9 +871,10 @@ impl<P: ProcessController, C: CredentialStore> AccountManager<P, C> {
             == Some(target.id.as_str());
 
         let cli_path = self.config.agy_cli_path.clone();
-        let (quota, maybe_tier) = if is_active {
-            let res = probe_fn(cli_path.as_deref())?;
-            if self.config.sync_windows_credentials {
+        let probe = if is_active {
+            let probe = probe_fn(cli_path.as_deref())?;
+            let allow_save_cred = verify_probe_matches_profile(&target, &probe, true)?;
+            if allow_save_cred && self.config.sync_windows_credentials {
                 let cred_file = self
                     .config
                     .vault_dir
@@ -883,7 +884,7 @@ impl<P: ProcessController, C: CredentialStore> AccountManager<P, C> {
                     .cred_store
                     .export_scoped_credentials(target.scope_id.as_deref(), &cred_file);
             }
-            res
+            probe
         } else {
             let target_cred = self
                 .config
@@ -905,32 +906,36 @@ impl<P: ProcessController, C: CredentialStore> AccountManager<P, C> {
                 .import_scoped_credentials(&target_cred)
                 .map_err(|e| format!("载入「{}」凭据快照失败: {}", target.alias, e))?;
 
-            let res = probe_fn(cli_path.as_deref())?;
-            if self.config.sync_windows_credentials {
+            let probe = probe_fn(cli_path.as_deref())?;
+            // 硬性归属校验：仅当认证邮箱与目标账号匹配才允许写盘并回存续期凭据，绝不让串号覆盖快照
+            let allow_save_cred = verify_probe_matches_profile(&target, &probe, false)?;
+            if allow_save_cred && self.config.sync_windows_credentials {
                 let _ = self
                     .cred_store
                     .export_scoped_credentials(target.scope_id.as_deref(), &target_cred);
             }
-            res
+            probe
         };
 
         apply_probed_quota_to_index(
             &self.config.vault_dir,
             &mut self.index,
             &target.id,
-            quota,
-            maybe_tier,
+            probe.quota,
+            probe.plan_tier,
         )
     }
 
-    /// 一次性静默轮询刷新全部已收录账号的实时官方配额（优先直刷激活号，再通过单层 RAII 守卫依次轮询非激活号，结束自动还原原激活凭据）。
+    /// 一次性静默轮询刷新全部已收录账号的实时官方配额。
+    /// 优先零切换直刷当前激活号，随后每个非激活账号逐个执行短脉冲借用 + 认证邮箱防串号校验 + 即时还原，
+    /// 确保任一备选账号快照异常绝不污染其他账号或桌面端当前凭据。
     pub fn refresh_all_profiles_quota_with_probe<F, G>(
         &mut self,
         mut probe_fn: F,
         mut on_progress: G,
     ) -> (usize, Vec<String>)
     where
-        F: FnMut(Option<&Path>) -> Result<(QuotaSnapshot, Option<PlanTier>), String>,
+        F: FnMut(Option<&Path>) -> Result<OfficialCliQuotaProbe, String>,
         G: FnMut(usize, usize, &AccountProfile) -> bool,
     {
         let _ = self.reload_index();
@@ -958,83 +963,14 @@ impl<P: ProcessController, C: CredentialStore> AccountManager<P, C> {
         let total = ordered.len();
         let mut updated_count = 0usize;
         let mut errors = Vec::new();
-        let mut processed = 0usize;
 
-        // 第 1 阶段：零凭据切换直接查询当前激活账号
-        let mut rest_start = 0usize;
-        if let Some(aid) = active_id.as_deref() {
-            if let Some(first) = ordered.first() {
-                if first.id == aid {
-                    rest_start = 1;
-                    processed += 1;
-                    match self.refresh_profile_quota_with_probe(&first.id, &mut probe_fn) {
-                        Ok(prof) => {
-                            updated_count += 1;
-                            if !on_progress(processed, total, &prof) {
-                                return (updated_count, errors);
-                            }
-                        }
-                        Err(e) => errors.push(format!("{}: {}", first.alias, e)),
-                    }
-                }
-            }
-        }
-
-        // 第 2 阶段：若存在其余非激活账号，使用单层外层 RAII 守卫批量轮询并在退出时一次性还原激活凭据
-        let inactive_slice = &ordered[rest_start..];
-        if inactive_slice.is_empty() {
-            return (updated_count, errors);
-        }
-
-        let guard_path = self.config.vault_dir.join(".cred_batch_guard.dpapi");
-        let _batch_guard = match CredentialRestoreGuard::capture(&self.cred_store, guard_path) {
-            Ok(g) => g,
-            Err(e) => {
-                errors.push(format!("备份激活凭据守卫失败: {}", e));
-                return (updated_count, errors);
-            }
-        };
-
-        let cli_path = self.config.agy_cli_path.clone();
-        for target in inactive_slice {
-            processed += 1;
-            let target_cred = self
-                .config
-                .vault_dir
-                .join(&target.snapshot_dir)
-                .join("win_creds.dpapi");
-            if !target_cred.is_file() {
-                errors.push(format!("{}（缺少凭据快照，需切换一次并自动回存）", target.alias));
-                continue;
-            }
-
-            let _ = self.cred_store.clear_scoped_credentials();
-            if let Err(e) = self.cred_store.import_scoped_credentials(&target_cred) {
-                errors.push(format!("{} 载入凭据失败: {}", target.alias, e));
-                continue;
-            }
-
-            match probe_fn(cli_path.as_deref()) {
-                Ok((quota, maybe_tier)) => {
-                    if self.config.sync_windows_credentials {
-                        let _ = self
-                            .cred_store
-                            .export_scoped_credentials(target.scope_id.as_deref(), &target_cred);
-                    }
-                    match apply_probed_quota_to_index(
-                        &self.config.vault_dir,
-                        &mut self.index,
-                        &target.id,
-                        quota,
-                        maybe_tier,
-                    ) {
-                        Ok(prof) => {
-                            updated_count += 1;
-                            if !on_progress(processed, total, &prof) {
-                                break;
-                            }
-                        }
-                        Err(e) => errors.push(format!("{} 保存额度失败: {}", target.alias, e)),
+        for (idx, target) in ordered.iter().enumerate() {
+            let processed = idx + 1;
+            match self.refresh_profile_quota_with_probe(&target.id, &mut probe_fn) {
+                Ok(prof) => {
+                    updated_count += 1;
+                    if !on_progress(processed, total, &prof) {
+                        break;
                     }
                 }
                 Err(e) => {
@@ -1226,6 +1162,33 @@ fn apply_probed_quota_to_index(
     };
     index.save_atomic(&index_path).map_err(|e| e.to_string())?;
     Ok(updated)
+}
+
+/// 核验官方 CLI 本次认证邮箱是否与目标账号一致，返回是否允许同步更新凭据快照文件。
+fn verify_probe_matches_profile(
+    target: &AccountProfile,
+    probe: &OfficialCliQuotaProbe,
+    is_active: bool,
+) -> Result<bool, String> {
+    if let (Some(expected), Some(actual)) = (
+        target.email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        probe.authenticated_email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if !expected.eq_ignore_ascii_case(actual) {
+            return Err(format!(
+                "账号「{}」凭据归属不匹配（预期 {}，实际认证为 {}），已拦截以防额度串号，请切至该账号重新同步一次快照",
+                target.alias, expected, actual
+            ));
+        }
+        return Ok(true);
+    }
+
+    if is_active {
+        return Ok(true);
+    }
+
+    // 非激活账号若未读取到官方日志认证邮箱，则不回写覆盖磁盘快照文件以防混淆
+    Ok(target.email.is_none())
 }
 
 /// 根据邮箱生成干净易读的默认账号别名（完整邮箱保留在 `email` 字段展示）。

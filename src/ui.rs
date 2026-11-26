@@ -8,20 +8,22 @@
 
 use crate::config::{detect_official_agy_cli, AppConfig};
 use crate::local_reader::{
-    install_or_verify_official_agy_cli, try_read_official_cli_quota_with_tier,
+    install_or_verify_official_agy_cli, try_read_official_cli_quota_verified,
     ClipboardQuotaWatcher, CurrentDesktopState, OfficialCliSetupReport,
 };
 use crate::model::{format_duration_zh, AccountProfile, PlanTier, QuotaSnapshot};
 use crate::monitor::{LogQuotaMonitor, MonitorEvent, MonitorPhase};
 use crate::switcher::{AccountManager, SwitchOutcome};
-use crate::win_cred::WindowsCredentialStore;
+use crate::win_cred::{SystemCredentialMutex, WindowsCredentialStore};
 use crate::win_process::WindowsProcessController;
 use chrono::Utc;
 use eframe::egui::{
     self, Align, Color32, FontData, FontDefinitions, FontFamily, Id, Key, Order, Pos2, Rect,
     RichText, Rounding, Sense, Shadow, Stroke, Vec2,
 };
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -259,6 +261,8 @@ pub struct SwitcherApp {
     last_automation_instant: std::time::Instant,
     last_quota_refresh_instant: std::time::Instant,
     last_cli_sync_instant: std::time::Instant,
+    /// 最近一次切号完成时间戳（切号后 15 秒保护期内避免跨号轮询干扰新启动的桌面端）。
+    last_switch_instant: Option<std::time::Instant>,
     clipboard_watcher: ClipboardQuotaWatcher,
     awaiting_new_login: bool,
     pending_new_scope: Option<(String, u8)>,
@@ -329,6 +333,7 @@ impl SwitcherApp {
             last_automation_instant: std::time::Instant::now(),
             last_quota_refresh_instant: std::time::Instant::now(),
             last_cli_sync_instant: std::time::Instant::now(),
+            last_switch_instant: None,
             clipboard_watcher: ClipboardQuotaWatcher::new(),
             awaiting_new_login: false,
             pending_new_scope: None,
@@ -483,6 +488,7 @@ impl SwitcherApp {
 
         std::thread::spawn(move || {
             let _guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _sys_lock = SystemCredentialMutex::lock_global();
             let res = AccountManager::new(cfg, WindowsProcessController, WindowsCredentialStore)
                 .map_err(|e| e.to_string())
                 .and_then(|mut mgr| {
@@ -516,6 +522,7 @@ impl SwitcherApp {
 
         std::thread::spawn(move || {
             let _guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _sys_lock = SystemCredentialMutex::lock_global();
             let res = AccountManager::new(cfg, WindowsProcessController, WindowsCredentialStore)
                 .map_err(|e| e.to_string())
                 .and_then(|mut mgr| mgr.switch_to_profile(&profile_id).map_err(|e| e.to_string()));
@@ -539,6 +546,7 @@ impl SwitcherApp {
 
         std::thread::spawn(move || {
             let _guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _sys_lock = SystemCredentialMutex::lock_global();
             let res = AccountManager::new(cfg, WindowsProcessController, WindowsCredentialStore)
                 .map_err(|e| e.to_string())
                 .and_then(|mut mgr| mgr.prepare_fresh_login().map_err(|e| e.to_string()));
@@ -562,6 +570,7 @@ impl SwitcherApp {
 
         std::thread::spawn(move || {
             let _guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _sys_lock = SystemCredentialMutex::lock_global();
             let res = AccountManager::new(cfg, WindowsProcessController, WindowsCredentialStore)
                 .map_err(|e| e.to_string())
                 .and_then(|mut mgr| mgr.rollback_last_switch().map_err(|e| e.to_string()));
@@ -638,6 +647,7 @@ impl SwitcherApp {
 
         std::thread::spawn(move || {
             let _guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _sys_lock = SystemCredentialMutex::lock_global();
             if cancel_flag.load(Ordering::SeqCst) {
                 let _ = tx.send(WorkerMessage::QuotaBatchFinished {
                     silent: true,
@@ -653,7 +663,7 @@ impl SwitcherApp {
                 Ok(mut mgr) => {
                     if let Some(pid) = target_profile_id {
                         match mgr
-                            .refresh_profile_quota_with_probe(&pid, try_read_official_cli_quota_with_tier)
+                            .refresh_profile_quota_with_probe(&pid, try_read_official_cli_quota_verified)
                         {
                             Ok(profile) => {
                                 let _ = tx.send(WorkerMessage::QuotaProfileSynced {
@@ -683,7 +693,7 @@ impl SwitcherApp {
                         let ctx_step = ctx_clone.clone();
                         let cancel_step = Arc::clone(&cancel_flag);
                         let (updated_count, errors) = mgr.refresh_all_profiles_quota_with_probe(
-                            try_read_official_cli_quota_with_tier,
+                            try_read_official_cli_quota_verified,
                             move |current, total, profile| {
                                 let _ = tx_step.send(WorkerMessage::QuotaProfileSynced {
                                     current,
@@ -747,6 +757,7 @@ impl SwitcherApp {
                         Ok(outcome) => {
                             self.awaiting_new_login = false;
                             self.pending_new_scope = None;
+                            self.last_switch_instant = Some(std::time::Instant::now());
                             self.refresh_state();
                             let _ = self.manager.refresh_active_auto_quota(Utc::now());
                             self.set_notice(
@@ -761,8 +772,8 @@ impl SwitcherApp {
                                     }
                                 ),
                             );
-                            // 切号完成后立即在后台同步全部账号实时配额
-                            self.spawn_quota_sync(ctx, None, true);
+                            // 切号刚完成后的 15 秒保护期内，只零凭据直刷刚刚切换到的激活号，避免临时切凭据干扰桌面端冷启动登录
+                            self.spawn_quota_sync(ctx, Some(outcome.target_profile.id), true);
                         }
                         Err(err) => self.set_notice(false, format!("切换失败: {}", err)),
                     }
@@ -1007,6 +1018,11 @@ impl SwitcherApp {
         }
 
         // 3. 后台全账号实时配额自动同步（每 120 秒常规全量同步，或遇到刚到点重置/未获取窗口超过 45 秒即自动重刷）
+        // 切号刚完成 15 秒冷启动保护期内跳过跨号轮询，确保新拉起的桌面端平稳加载当前号凭据
+        let switch_settled = self
+            .last_switch_instant
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(15))
+            .unwrap_or(true);
         let need_reset_reprobe = self.last_cli_sync_instant.elapsed()
             >= std::time::Duration::from_secs(45)
             && self
@@ -1018,7 +1034,8 @@ impl SwitcherApp {
         let due_periodic_sync =
             self.last_cli_sync_instant.elapsed() >= std::time::Duration::from_secs(120);
 
-        if (need_reset_reprobe || due_periodic_sync)
+        if switch_settled
+            && (need_reset_reprobe || due_periodic_sync)
             && !self.quota_sync_running
             && !self.manager.index.profiles.is_empty()
             && self.is_official_cli_ready()
@@ -1240,6 +1257,7 @@ impl SwitcherApp {
                         egui::Layout::top_down(Align::Min),
                         |ui| {
                             ui.horizontal(|ui| {
+                                let privacy_on = self.manager.config.privacy_mask_enabled;
                                 let left_max_w = (stage_w - 92.0).max(160.0);
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(left_max_w, 18.0),
@@ -1247,9 +1265,14 @@ impl SwitcherApp {
                                     |ui| {
                                         if let Some((ok, msg)) = &self.status_notice {
                                             status_dot(ui, if *ok { pal.green } else { pal.red });
+                                            let display_msg = if privacy_on {
+                                                redact_emails_in_text(msg)
+                                            } else {
+                                                msg.clone()
+                                            };
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(msg)
+                                                    RichText::new(display_msg)
                                                         .size(FONT_META)
                                                         .color(pal.text_primary),
                                                 )
@@ -1283,6 +1306,7 @@ impl SwitcherApp {
                             });
 
                             if self.logs_expanded {
+                                let privacy_on = self.manager.config.privacy_mask_enabled;
                                 ui.add_space(8.0);
                                 draw_hairline(ui, pal.border);
                                 ui.add_space(8.0);
@@ -1291,8 +1315,13 @@ impl SwitcherApp {
                                     .stick_to_bottom(true)
                                     .show(ui, |ui| {
                                         for line in &self.ui_logs {
+                                            let display_line = if privacy_on {
+                                                redact_emails_in_text(line)
+                                            } else {
+                                                line.clone()
+                                            };
                                             ui.label(
-                                                RichText::new(line)
+                                                RichText::new(display_line)
                                                     .size(FONT_META)
                                                     .color(pal.text_secondary),
                                             );
@@ -1306,8 +1335,13 @@ impl SwitcherApp {
                                                     .color(pal.text_primary),
                                             );
                                             for line in &self.monitor.recent_logs {
+                                                let display_line = if privacy_on {
+                                                    redact_emails_in_text(line)
+                                                } else {
+                                                    line.clone()
+                                                };
                                                 ui.label(
-                                                    RichText::new(line)
+                                                    RichText::new(display_line)
                                                         .size(FONT_META)
                                                         .color(pal.text_secondary),
                                                 );
@@ -1421,21 +1455,36 @@ impl SwitcherApp {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // 左 Hero 卡：当前桌面会话 + 零弹窗一键收录 / 登录新号
+            // 左 Hero 卡：当前桌面会话 + 一键隐藏隐私按钮 + 零弹窗一键收录 / 登录新号
             ui.allocate_ui_with_layout(
                 Vec2::new(col_w, 0.0),
                 egui::Layout::top_down(Align::Min),
                 |ui| {
                     apple_bento_card(pal, 22.0, false).show(ui, |ui| {
                         let inner_w = col_w - 48.0;
+                        let privacy_on = self.manager.config.privacy_mask_enabled;
                         ui.set_min_size(Vec2::new(inner_w, synced_left_min_h));
                         ui.set_max_width(inner_w);
-                        ui.label(
-                            RichText::new("当前桌面会话")
-                                .size(FONT_META)
-                                .family(bold_family())
-                                .color(pal.text_secondary),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("当前桌面会话")
+                                    .size(FONT_META)
+                                    .family(bold_family())
+                                    .color(pal.text_secondary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if apple_privacy_pill(ui, pal, privacy_on).clicked() {
+                                    self.manager.config.privacy_mask_enabled = !privacy_on;
+                                    self.save_config();
+                                    let tip = if self.manager.config.privacy_mask_enabled {
+                                        "已开启隐私模糊马赛克保护"
+                                    } else {
+                                        "已恢复显示隐私信息"
+                                    };
+                                    self.set_notice(true, tip);
+                                }
+                            });
+                        });
                         ui.add_space(6.0);
 
                         let hero_title = matched
@@ -1454,38 +1503,80 @@ impl SwitcherApp {
                                     "尚未登录账号".to_string()
                                 }
                             });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(hero_title)
-                                    .size(FONT_HERO_TITLE)
-                                    .family(bold_family())
-                                    .color(pal.text_primary),
-                            )
-                            .truncate(),
-                        );
+                        if privacy_on
+                            && alias_exposes_email(&hero_title, self.desktop_state.email.as_deref())
+                        {
+                            draw_mosaic_blur_pill(
+                                ui,
+                                pal,
+                                self.manager.config.dark_mode,
+                                176.0,
+                                28.0,
+                                stable_hash_u64(&hero_title),
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&hero_title)
+                                        .size(FONT_HERO_TITLE)
+                                        .family(bold_family())
+                                        .color(pal.text_primary),
+                                )
+                                .truncate(),
+                            );
+                        }
                         ui.add_space(4.0);
 
-                        let subhead = match (&self.desktop_state.email, &matched) {
-                            (Some(email), Some(p)) => {
-                                format!("{}  ·  {}", email, p.tier.display_name())
+                        if let Some(email) = &self.desktop_state.email {
+                            let suffix = if let Some(p) = &matched {
+                                format!("  ·  {}", p.tier.display_name())
+                            } else {
+                                "  ·  尚未收录".to_string()
+                            };
+                            if privacy_on {
+                                ui.horizontal(|ui| {
+                                    draw_mosaic_blur_pill(
+                                        ui,
+                                        pal,
+                                        self.manager.config.dark_mode,
+                                        154.0,
+                                        16.0,
+                                        stable_hash_u64(email),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(suffix)
+                                                .size(FONT_BODY)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{}{}", email, suffix))
+                                            .size(FONT_BODY)
+                                            .color(pal.text_secondary),
+                                    )
+                                    .truncate(),
+                                );
                             }
-                            (Some(email), None) => format!("{}  ·  尚未收录", email),
-                            (None, _) => {
-                                if self.desktop_state.is_running() {
-                                    "请在 Antigravity 窗口内完成 Google 账号登录".to_string()
-                                } else {
-                                    "未检测到登录会话，可切换已有账号或登录新账号".to_string()
-                                }
-                            }
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(subhead)
-                                    .size(FONT_BODY)
-                                    .color(pal.text_secondary),
-                            )
-                            .truncate(),
-                        );
+                        } else {
+                            let subhead = if self.desktop_state.is_running() {
+                                "请在 Antigravity 窗口内完成 Google 账号登录"
+                            } else {
+                                "未检测到登录会话，可切换已有账号或登录新账号"
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(subhead)
+                                        .size(FONT_BODY)
+                                        .color(pal.text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        }
 
                         ui.add_space(18.0);
                         ui.horizontal(|ui| {
@@ -1835,31 +1926,83 @@ impl SwitcherApp {
         apple_bento_card(pal, 20.0, is_active).show(ui, |ui| {
             ui.set_min_width(tile_w - 48.0);
 
-            // 顶栏：左账号名与邮箱（明确限宽并截断），右苹果蓝切换胶囊或当前激活状态
+            // 顶栏：左账号名与邮箱（开启隐私隐藏时显示模糊马赛克条，未开启正常显示），右苹果蓝切换胶囊或当前激活状态
+            let privacy_on = self.manager.config.privacy_mask_enabled;
             ui.horizontal(|ui| {
                 let row_w = ui.available_width();
                 let left_max_w = (row_w - 96.0).max(140.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(left_max_w);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&profile.alias)
-                                .size(FONT_CARD_TITLE)
-                                .family(bold_family())
-                                .color(pal.text_primary),
-                        )
-                        .truncate(),
-                    );
+                    if privacy_on
+                        && alias_exposes_email(&profile.alias, profile.email.as_deref())
+                    {
+                        draw_mosaic_blur_pill(
+                            ui,
+                            pal,
+                            self.manager.config.dark_mode,
+                            140.0,
+                            20.0,
+                            stable_hash_u64(&profile.alias),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&profile.alias)
+                                    .size(FONT_CARD_TITLE)
+                                    .family(bold_family())
+                                    .color(pal.text_primary),
+                            )
+                            .truncate(),
+                        );
+                    }
                     ui.add_space(2.0);
-                    let email_str = profile.email.as_deref().unwrap_or("未标注邮箱");
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{}  ·  {}", email_str, profile.tier.display_name()))
+                    if let Some(email) = profile.email.as_deref() {
+                        if privacy_on {
+                            ui.horizontal(|ui| {
+                                draw_mosaic_blur_pill(
+                                    ui,
+                                    pal,
+                                    self.manager.config.dark_mode,
+                                    136.0,
+                                    14.5,
+                                    stable_hash_u64(email),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("  ·  {}", profile.tier.display_name()))
+                                            .size(FONT_META)
+                                            .color(pal.text_secondary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{}  ·  {}",
+                                        email,
+                                        profile.tier.display_name()
+                                    ))
+                                    .size(FONT_META)
+                                    .color(pal.text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "未标注邮箱  ·  {}",
+                                    profile.tier.display_name()
+                                ))
                                 .size(FONT_META)
                                 .color(pal.text_secondary),
-                        )
-                        .truncate(),
-                    );
+                            )
+                            .truncate(),
+                        );
+                    }
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -2132,6 +2275,7 @@ impl SwitcherApp {
                 });
 
                 cols[1].vertical(|ui| {
+                    let privacy_on = self.manager.config.privacy_mask_enabled;
                     ui.label(
                         RichText::new("自动接管顺位队列")
                             .size(FONT_CARD_TITLE)
@@ -2148,12 +2292,33 @@ impl SwitcherApp {
                         .select_best_candidate_for_auto_switch(active_id.as_deref(), now)
                     {
                         Ok(next) => {
-                            ui.label(
-                                RichText::new(format!("首选接管：{}", next.alias))
-                                    .size(FONT_BODY)
-                                    .family(bold_family())
-                                    .color(pal.blue),
-                            );
+                            if privacy_on
+                                && alias_exposes_email(&next.alias, next.email.as_deref())
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("首选接管：")
+                                            .size(FONT_BODY)
+                                            .family(bold_family())
+                                            .color(pal.blue),
+                                    );
+                                    draw_mosaic_blur_pill(
+                                        ui,
+                                        pal,
+                                        self.manager.config.dark_mode,
+                                        116.0,
+                                        15.5,
+                                        stable_hash_u64(&next.alias),
+                                    );
+                                });
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("首选接管：{}", next.alias))
+                                        .size(FONT_BODY)
+                                        .family(bold_family())
+                                        .color(pal.blue),
+                                );
+                            }
                         }
                         Err(reason) => {
                             ui.label(
@@ -2177,11 +2342,29 @@ impl SwitcherApp {
                             let (s5, sw) = p.quota.auto_select_score(now);
                             format!("待命 · 5小时 {:.0}% · 周 {:.0}%", s5, sw)
                         };
-                        ui.label(
-                            RichText::new(format!("{}   /   {}", p.alias, status))
-                                .size(FONT_META)
-                                .color(pal.text_secondary),
-                        );
+                        if privacy_on && alias_exposes_email(&p.alias, p.email.as_deref()) {
+                            ui.horizontal(|ui| {
+                                draw_mosaic_blur_pill(
+                                    ui,
+                                    pal,
+                                    self.manager.config.dark_mode,
+                                    108.0,
+                                    14.0,
+                                    stable_hash_u64(&p.alias),
+                                );
+                                ui.label(
+                                    RichText::new(format!("   /   {}", status))
+                                        .size(FONT_META)
+                                        .color(pal.text_secondary),
+                                );
+                            });
+                        } else {
+                            ui.label(
+                                RichText::new(format!("{}   /   {}", p.alias, status))
+                                    .size(FONT_META)
+                                    .color(pal.text_secondary),
+                            );
+                        }
                     }
                 });
             });
@@ -2651,7 +2834,10 @@ impl SwitcherApp {
                     ui.end_row();
 
                     ui.label(RichText::new("邮箱").size(FONT_BODY).color(pal.text_secondary));
-                    ui.text_edit_singleline(&mut self.edit_dlg.email);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.edit_dlg.email)
+                            .password(self.manager.config.privacy_mask_enabled),
+                    );
                     ui.end_row();
 
                     ui.label(RichText::new("套餐").size(FONT_BODY).color(pal.text_secondary));
@@ -3472,4 +3658,150 @@ fn install_apple_typography(ctx: &egui::Context) {
         .insert(FontFamily::Name(Arc::from(APPLE_BOLD_FAMILY)), bold_chain);
 
     ctx.set_fonts(fonts);
+}
+
+/// 主页左 Hero 卡一键隐私模糊切换胶囊按钮。
+fn apple_privacy_pill(ui: &mut egui::Ui, pal: &Palette, active: bool) -> egui::Response {
+    let text = if active { "显示隐私" } else { "隐藏隐私" };
+    let (fill, text_color, stroke) = if active {
+        (pal.blue_soft, pal.blue, Stroke::new(1.0_f32, pal.blue))
+    } else {
+        (pal.bg_subtle, pal.text_secondary, Stroke::NONE)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text).size(FONT_META).color(text_color))
+            .fill(fill)
+            .stroke(stroke)
+            .rounding(Rounding::same(999.0))
+            .min_size(Vec2::new(0.0, 24.0)),
+    )
+}
+
+/// 判断别名是否包含 `@` 或邮箱前缀（防止开启隐私隐藏时别名为邮箱前缀导致间接泄漏）。
+fn alias_exposes_email(alias: &str, email: Option<&str>) -> bool {
+    let a = alias.trim();
+    if a.contains('@') {
+        return true;
+    }
+    if let Some(mail) = email.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((local, _)) = mail.split_once('@') {
+            let local_trimmed = local.trim();
+            if local_trimmed.chars().count() >= 3
+                && a.to_ascii_lowercase()
+                    .contains(&local_trimmed.to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 计算用于马赛克矩阵伪随机着色的稳定 64 位种子，保证每帧静止不闪烁。
+fn stable_hash_u64(text: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// 自绘 Apple 风格柔和模糊马赛克遮罩胶囊（完全不渲染原始文本，物理级防截图/录屏还原）。
+fn draw_mosaic_blur_pill(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    dark_mode: bool,
+    width: f32,
+    height: f32,
+    seed: u64,
+) {
+    let w = width.min(ui.available_width()).max(44.0);
+    let h = height.max(13.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let painter = ui.painter();
+    let radius = (h * 0.30).clamp(4.0, 9.0);
+
+    // 1. 柔和磨砂胶囊底层
+    let base_fill = if dark_mode {
+        Color32::from_rgba_unmultiplied(46, 46, 50, 220)
+    } else {
+        Color32::from_rgba_unmultiplied(230, 232, 236, 235)
+    };
+    painter.rect_filled(rect, Rounding::same(radius), base_fill);
+
+    // 2. 多行错落半透明像素马赛克矩阵（形成物理级高斯马赛克质感）
+    let inner = rect.shrink(2.5);
+    if inner.width() > 6.0 && inner.height() > 4.0 {
+        let rows: usize = if h >= 22.0 { 3 } else { 2 };
+        let cell_h = inner.height() / rows as f32;
+        let cell_w = cell_h.clamp(4.5, 8.0);
+        let cols = ((inner.width() / cell_w).floor() as usize).max(4);
+        let step_w = inner.width() / cols as f32;
+
+        let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for r in 0..rows {
+            for c in 0..cols {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let tone = ((rng >> 32) % 4) as u8;
+                let block_color = if dark_mode {
+                    match tone {
+                        0 => Color32::from_rgba_unmultiplied(68, 68, 74, 210),
+                        1 => Color32::from_rgba_unmultiplied(88, 88, 96, 185),
+                        2 => Color32::from_rgba_unmultiplied(54, 54, 58, 220),
+                        _ => Color32::from_rgba_unmultiplied(108, 108, 116, 165),
+                    }
+                } else {
+                    match tone {
+                        0 => Color32::from_rgba_unmultiplied(186, 190, 198, 200),
+                        1 => Color32::from_rgba_unmultiplied(208, 211, 218, 185),
+                        2 => Color32::from_rgba_unmultiplied(166, 170, 178, 190),
+                        _ => Color32::from_rgba_unmultiplied(222, 224, 230, 175),
+                    }
+                };
+                let cell_rect = Rect::from_min_size(
+                    Pos2::new(
+                        inner.left() + c as f32 * step_w + 0.5,
+                        inner.top() + r as f32 * cell_h + 0.5,
+                    ),
+                    Vec2::new((step_w - 1.0).max(1.0), (cell_h - 1.0).max(1.0)),
+                );
+                painter.rect_filled(cell_rect, Rounding::same(1.2), block_color);
+            }
+        }
+    }
+
+    // 3. 柔和前景薄雾高光滤镜 + 微边界，模拟磨砂高斯模糊效果
+    let haze_fill = if dark_mode {
+        Color32::from_rgba_unmultiplied(28, 28, 32, 65)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 60)
+    };
+    painter.rect_filled(rect, Rounding::same(radius), haze_fill);
+    painter.rect_stroke(rect, Rounding::same(radius), Stroke::new(0.8_f32, pal.border));
+}
+
+/// 对底部状态栏或展开日志中出现的邮箱字符串执行脱敏替换。
+fn redact_emails_in_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for chunk in input.split_inclusive(|c: char| c.is_whitespace()) {
+        let trimmed = chunk.trim_end();
+        let ws_suffix = &chunk[trimmed.len()..];
+        if trimmed.contains('@') {
+            let clean = trimmed.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '"' | '\'' | '「' | '」' | '（' | '）'
+                )
+            });
+            if clean.contains('@') {
+                if let Some(pos) = trimmed.find(clean) {
+                    out.push_str(&trimmed[..pos]);
+                    out.push_str("••••@••••");
+                    out.push_str(&trimmed[pos + clean.len()..]);
+                    out.push_str(ws_suffix);
+                    continue;
+                }
+            }
+        }
+        out.push_str(chunk);
+    }
+    out
 }

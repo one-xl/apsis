@@ -5,12 +5,12 @@
 
 use agy_switcher::config::AppConfig;
 use agy_switcher::local_reader::{
-    install_or_verify_official_agy_cli, parse_usage_text, try_read_official_cli_quota_with_tier,
+    install_or_verify_official_agy_cli, parse_usage_text, try_read_official_cli_quota_verified,
 };
 use agy_switcher::model::{mask_scope_value, PlanTier, QuotaSnapshot};
 use agy_switcher::monitor::{LogQuotaMonitor, MonitorPhase};
 use agy_switcher::switcher::AccountManager;
-use agy_switcher::win_cred::WindowsCredentialStore;
+use agy_switcher::win_cred::{SystemCredentialMutex, WindowsCredentialStore};
 use agy_switcher::win_process::WindowsProcessController;
 use chrono::Utc;
 use std::path::PathBuf;
@@ -174,6 +174,7 @@ fn run() -> Result<(), String> {
             }
         }
         "snapshot" => {
+            let _sys_lock = SystemCredentialMutex::lock_global();
             let alias = positional.get(1).map(String::as_str).unwrap_or("");
             let p = manager
                 .capture_current_account(alias, tier_arg, "", None, None, true)
@@ -204,6 +205,7 @@ fn run() -> Result<(), String> {
             }
         }
         "switch" => {
+            let _sys_lock = SystemCredentialMutex::lock_global();
             let query = positional.get(1).ok_or("switch 缺少目标账号名或 ID")?;
             let out = manager
                 .switch_to_profile(query)
@@ -217,10 +219,12 @@ fn run() -> Result<(), String> {
             );
         }
         "rollback" => {
+            let _sys_lock = SystemCredentialMutex::lock_global();
             let dir = manager.rollback_last_switch().map_err(|e| e.to_string())?;
             println!("已回滚到: {}", dir.display());
         }
         "refresh-quota" => {
+            let _sys_lock = SystemCredentialMutex::lock_global();
             if let Some(q) = positional.get(1) {
                 let target = manager
                     .find_profile(q)
@@ -228,7 +232,7 @@ fn run() -> Result<(), String> {
                     .clone();
                 let updated = manager.refresh_profile_quota_with_probe(
                     &target.id,
-                    try_read_official_cli_quota_with_tier,
+                    try_read_official_cli_quota_verified,
                 )?;
                 println!(
                     "已同步「{}」官方实时额度（来源={}）:",
@@ -246,7 +250,7 @@ fn run() -> Result<(), String> {
                     return Err("当前仓库尚无已收录账号，请先执行 snapshot 收录".to_string());
                 }
                 let (updated_count, errors) = manager.refresh_all_profiles_quota_with_probe(
-                    try_read_official_cli_quota_with_tier,
+                    try_read_official_cli_quota_verified,
                     |cur, tot, updated| {
                         println!(
                             "[{}/{}] 已同步「{}」官方实时额度（来源={}）:",

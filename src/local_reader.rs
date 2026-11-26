@@ -732,15 +732,65 @@ fn run_official_agy_install_script() -> Result<(), String> {
     Err(format!("未能调用 PowerShell 执行官方安装脚本（{}）", last_err))
 }
 
+/// 官方 `agy` CLI 单次额度探测回执（附带从官方日志提取的真实认证账号邮箱，用于防串号校验）。
+#[derive(Debug, Clone)]
+pub struct OfficialCliQuotaProbe {
+    /// 解析得到的双模型池实时配额快照。
+    pub quota: QuotaSnapshot,
+    /// 若官方返回中携带订阅套餐等级，则一并提取。
+    pub plan_tier: Option<PlanTier>,
+    /// 从官方 `--log-file` 的 `applyAuthResult: email=...` 提取的本次查询真实认证邮箱。
+    pub authenticated_email: Option<String>,
+}
+
+/// 从官方 `agy` CLI 运行日志中提取最后一次认证成功的用户邮箱（`applyAuthResult: email=...`）。
+pub fn parse_authenticated_email_from_cli_log(log_text: &str) -> Option<String> {
+    let mut found = None;
+    for line in log_text.lines() {
+        if let Some(pos) = line.find("applyAuthResult:") {
+            let tail = &line[pos..];
+            if let Some(epos) = tail.find("email=") {
+                let after = &tail[epos + "email=".len()..];
+                let candidate = after
+                    .split(|c: char| c == ',' || c.is_whitespace() || c == ';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if looks_like_email(candidate) {
+                    found = Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// 临时日志文件自动清理守卫（离开作用域必删）。
+struct TempProbeLogGuard(PathBuf);
+
+impl Drop for TempProbeLogGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// 受控调用本机官方 `agy` CLI 实时查询当前登录账号的官方配额（免再次登录、零消耗额度、无黑窗）。
 pub fn try_read_official_cli_quota(cli_path: Option<&Path>) -> Result<QuotaSnapshot, String> {
-    try_read_official_cli_quota_with_tier(cli_path).map(|(q, _)| q)
+    try_read_official_cli_quota_verified(cli_path).map(|p| p.quota)
 }
 
 /// 受控调用本机官方 `agy` CLI 查询双模型池实时额度，并同时尝试提取订阅套餐信息。
 pub fn try_read_official_cli_quota_with_tier(
     cli_path: Option<&Path>,
 ) -> Result<(QuotaSnapshot, Option<PlanTier>), String> {
+    let probe = try_read_official_cli_quota_verified(cli_path)?;
+    Ok((probe.quota, probe.plan_tier))
+}
+
+/// 受控调用本机官方 `agy` CLI 查询双模型池实时额度，同时借助 `--log-file` 捕获本次实际认证的账号邮箱用于防串号校验。
+pub fn try_read_official_cli_quota_verified(
+    cli_path: Option<&Path>,
+) -> Result<OfficialCliQuotaProbe, String> {
     let discovered = cli_path
         .filter(|p| p.is_file())
         .map(Path::to_path_buf)
@@ -750,19 +800,53 @@ pub fn try_read_official_cli_quota_with_tier(
         "本机未检测到官方 `agy` CLI（默认位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe），已保持纯本地只读模式。".to_string()
     })?;
 
-    // 1. 优先执行官方结构化 JSON 无交互只读命令：`agy -p "/usage" --output-format json`
-    let (ok_json, stdout_json, stderr_json) =
-        run_agy_non_interactive(&path, &["-p", "/usage", "--output-format", "json"])?;
+    let unique_nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tmp_log = std::env::temp_dir().join(format!(
+        "apsis_agy_probe_{}_{}.log",
+        std::process::id(),
+        unique_nanos
+    ));
+    let _cleanup = TempProbeLogGuard(tmp_log.clone());
+    let tmp_log_str = tmp_log.to_string_lossy().into_owned();
+
+    // 1. 优先执行官方结构化 JSON 无交互只读命令，并指定独立临时日志以便核验实际认证身份
+    let (ok_json, stdout_json, stderr_json) = run_agy_non_interactive(
+        &path,
+        &[
+            "--log-file",
+            &tmp_log_str,
+            "-p",
+            "/usage",
+            "--output-format",
+            "json",
+        ],
+    )?;
     if ok_json && !stdout_json.is_empty() {
-        if let Ok(parsed) = parse_official_cli_usage_output(&stdout_json, Utc::now()) {
-            return Ok(parsed);
+        if let Ok((quota, plan_tier)) = parse_official_cli_usage_output(&stdout_json, Utc::now()) {
+            let authenticated_email = fs::read_to_string(&tmp_log)
+                .ok()
+                .and_then(|txt| parse_authenticated_email_from_cli_log(&txt));
+            return Ok(OfficialCliQuotaProbe {
+                quota,
+                plan_tier,
+                authenticated_email,
+            });
         }
     }
 
-    // 2. 兜底执行轻量纯文本只读命令：`agy -p "/usage"`
-    let (ok_txt, stdout_txt, stderr_txt) = run_agy_non_interactive(&path, &["-p", "/usage"])?;
+    // 2. 兜底执行轻量纯文本只读命令
+    let (ok_txt, stdout_txt, stderr_txt) =
+        run_agy_non_interactive(&path, &["--log-file", &tmp_log_str, "-p", "/usage"])?;
     if ok_txt && !stdout_txt.is_empty() {
-        return parse_official_cli_usage_output(&stdout_txt, Utc::now());
+        let (quota, plan_tier) = parse_official_cli_usage_output(&stdout_txt, Utc::now())?;
+        let authenticated_email = fs::read_to_string(&tmp_log)
+            .ok()
+            .and_then(|txt| parse_authenticated_email_from_cli_log(&txt));
+        return Ok(OfficialCliQuotaProbe {
+            quota,
+            plan_tier,
+            authenticated_email,
+        });
     }
 
     let detail = [stderr_json, stdout_json, stderr_txt, stdout_txt]
@@ -1506,7 +1590,10 @@ mod tests {
 
     #[test]
     fn test_parse_official_agy_cli_json_and_tsv_output() {
-        let now = Utc::now();
+        // 固定基准时间，避免随真实系统时钟推移导致 reset_time 过期触发窗口已重置折算
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-25T16:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let json_sample = r#"{"conversation_id":"","status":"SUCCESS","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5863896,"reset_time":"2026-12-01T12:56:37Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.35830286,"reset_time":"2026-11-25T19:00:38Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"2026-12-02T15:34:53Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"2026-11-25T20:34:53Z"}]}]}}}"#;
 
         let (snap, _tier) = parse_official_cli_usage_output(json_sample, now).unwrap();
@@ -1545,5 +1632,16 @@ mod tests {
             Some("2.0.3-beta")
         );
         assert_eq!(extract_cli_version_string("   \n "), None);
+    }
+
+    #[test]
+    fn test_parse_authenticated_email_from_cli_log() {
+        let log = "I1126 22:17:43.814358 285 keyring.go:64] keyringAuth: loaded token\n\
+                   I1126 22:17:44.048738 1 server_oauth.go:221] applyAuthResult: email=alice@example.com, authMethod=consumer, quotaProject=\n";
+        assert_eq!(
+            parse_authenticated_email_from_cli_log(log).as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(parse_authenticated_email_from_cli_log("no auth info"), None);
     }
 }

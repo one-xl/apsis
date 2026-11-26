@@ -512,6 +512,69 @@ pub mod mock {
     }
 }
 
+/// 跨进程 Windows 命名互斥锁 RAII 封装，防止多开界面或 CLI 并发操作 Windows 凭据管理器导致账号凭据踩踏串号。
+#[cfg(windows)]
+pub struct SystemCredentialMutex {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    acquired: bool,
+}
+
+#[cfg(windows)]
+impl SystemCredentialMutex {
+    /// 获取全局跨进程凭据操作锁（作用域结束自动释放）。
+    pub fn lock_global() -> Self {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{
+            CreateMutexW, WaitForSingleObject, INFINITE,
+        };
+        // Win32 WAIT_ABANDONED (0x00000080)：前一个持有进程异常退出但当前进程已安全接管锁。
+        const WAIT_ABANDONED_STATUS: u32 = 0x0000_0080;
+
+        let name_wide = to_wide_null("Local\\Apsis_Credential_Sync_Mutex");
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name_wide.as_ptr());
+            if handle.is_null() {
+                return Self {
+                    handle: std::ptr::null_mut(),
+                    acquired: false,
+                };
+            }
+            let wait_res = WaitForSingleObject(handle, INFINITE);
+            let acquired = wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED_STATUS;
+            Self { handle, acquired }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SystemCredentialMutex {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+
+        unsafe {
+            if !self.handle.is_null() {
+                if self.acquired {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// 非 Windows 平台占位跨进程互斥锁。
+#[cfg(not(windows))]
+pub struct SystemCredentialMutex;
+
+#[cfg(not(windows))]
+impl SystemCredentialMutex {
+    /// 获取全局凭据锁（非 Windows 平台空实现）。
+    pub fn lock_global() -> Self {
+        Self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

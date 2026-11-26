@@ -161,6 +161,8 @@ pub struct AppConfig {
     pub auto_clipboard_quota_sync: bool,
     /// 检测到桌面端存在未收录的有效登录账号时自动热收录入库。
     pub auto_capture_new_login: bool,
+    /// 主页是否开启隐私信息模糊马赛克隐藏模式（隐藏邮箱及含邮箱特征的账号名）。
+    pub privacy_mask_enabled: bool,
     /// 界面主题偏好（true 为深色，false 为浅色）。
     pub dark_mode: bool,
     /// 一键日志监控与自动切号配置。
@@ -188,6 +190,7 @@ impl Default for AppConfig {
             auto_start_monitor: true,
             auto_clipboard_quota_sync: true,
             auto_capture_new_login: true,
+            privacy_mask_enabled: false,
             dark_mode: false,
             monitor,
         }

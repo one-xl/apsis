@@ -3,6 +3,7 @@
 //! 所有测试均在 `tempfile` 独立沙盒目录与 Mock 控制器中运行，绝不触碰宿主真实 Antigravity 数据与进程。
 
 use agy_switcher::config::AppConfig;
+use agy_switcher::local_reader::{CurrentDesktopState, OfficialCliQuotaProbe};
 use agy_switcher::model::{PlanTier, QuotaSnapshot, QuotaSource};
 use agy_switcher::monitor::{LogQuotaMonitor, MonitorEvent, MonitorPhase};
 use agy_switcher::switcher::{AccountManager, SwitcherError};
@@ -763,16 +764,17 @@ fn test_multi_account_quota_refresh_updates_all_and_restores_active_credentials(
                 "charlie@example.com" => 95.0,
                 _ => return Err("未知凭据".to_string()),
             };
-            Ok((
-                QuotaSnapshot {
+            Ok(OfficialCliQuotaProbe {
+                quota: QuotaSnapshot {
                     source: QuotaSource::OfficialCli,
                     window_5h_percent: Some(pct),
                     window_weekly_percent: Some(pct),
                     updated_at: Utc::now(),
                     ..Default::default()
                 },
-                None,
-            ))
+                plan_tier: None,
+                authenticated_email: Some(user),
+            })
         },
         |_cur, _tot, prof| {
             visited.push(prof.alias.clone());
@@ -804,6 +806,37 @@ fn test_multi_account_quota_refresh_updates_all_and_restores_active_credentials(
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].user_name.as_deref(), Some("charlie@example.com"));
     assert_eq!(restored[0].secret_blob, b"tok_charlie".to_vec());
+
+    // 防串号硬校验 1：模拟刷新 Alice 时官方 CLI 返回了 Charlie 的认证邮箱，必须拦截报错并保留 Alice 原有 25.0% 不被污染
+    let mismatch_err = mgr
+        .refresh_profile_quota_with_probe(&prof_a.id, |_| {
+            Ok(OfficialCliQuotaProbe {
+                quota: QuotaSnapshot {
+                    source: QuotaSource::OfficialCli,
+                    window_5h_percent: Some(99.0),
+                    window_weekly_percent: Some(99.0),
+                    updated_at: Utc::now(),
+                    ..Default::default()
+                },
+                plan_tier: None,
+                authenticated_email: Some("charlie@example.com".to_string()),
+            })
+        })
+        .unwrap_err();
+    assert!(mismatch_err.contains("凭据归属不匹配"));
+    assert_eq!(
+        mgr.find_profile(&prof_a.id).unwrap().quota.window_5h_percent,
+        Some(25.0)
+    );
+    assert_eq!(cred_store.snapshot_active()[0].secret_blob, b"tok_charlie".to_vec());
+
+    // 防串号硬校验 2：当桌面端切换为未收录新号时，match_active_profile 必须返回 None，不得回退为 Charlie
+    let untracked_state = CurrentDesktopState {
+        scope_id: Some("scope-brand-new-unknown".to_string()),
+        email: Some("newbie@example.com".to_string()),
+        ..Default::default()
+    };
+    assert!(mgr.match_active_profile(&untracked_state).is_none());
 
     // 再测试单号探测非激活号 Alice 即使失败报错，RAII 凭据守卫也必须还原为 Charlie
     let err = mgr
